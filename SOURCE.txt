@@ -1,0 +1,199 @@
+package com.zentrapvp.yetkiliaktiflik;
+
+import net.luckperms.api.LuckPerms;
+import net.luckperms.api.LuckPermsProvider;
+import net.luckperms.api.model.user.User;
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.entity.Player;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class YetkiliSureKomutu implements CommandExecutor, TabCompleter {
+
+    private final YetkiliAktiflik plugin;
+    private static final Pattern HEX_PATTERN = Pattern.compile("&#([A-Fa-f0-9]{6})");
+
+    public YetkiliSureKomutu(YetkiliAktiflik plugin) {
+        this.plugin = plugin;
+    }
+
+    public static String renkledir(String mesaj) {
+        if (mesaj == null) return "";
+        Matcher matcher = HEX_PATTERN.matcher(mesaj);
+        StringBuffer buffer = new StringBuffer();
+        while (matcher.find()) {
+            String color = matcher.group(1);
+            StringBuilder replacement = new StringBuilder("§x");
+            for (char c : color.toCharArray()) {
+                replacement.append('§').append(c);
+            }
+            matcher.appendReplacement(buffer, replacement.toString());
+        }
+        matcher.appendTail(buffer);
+        return ChatColor.translateAlternateColorCodes('&', buffer.toString());
+    }
+
+    public static String sureBicimlendir(int toplamSaniye) {
+        if (toplamSaniye < 60) {
+            return toplamSaniye + " saniye ";
+        }
+        int gun = toplamSaniye / 86400;
+        int kalanSaniye = toplamSaniye % 86400;
+        int saat = kalanSaniye / 3600;
+        kalanSaniye %= 3600;
+        int dakika = kalanSaniye / 60;
+
+        StringBuilder sb = new StringBuilder();
+        if (gun > 0) sb.append(gun).append(" gün ");
+        if (saat > 0) sb.append(saat).append(" saat ");
+        if (dakika > 0) sb.append(dakika).append(" dakika ");
+        
+        return sb.toString().trim();
+    }
+
+    private String t(String path, FileConfiguration config) {
+        return renkledir(config.getString("mesajlar." + path, ""));
+    }
+
+    private boolean yetkiliRankinaSahipMi(Player player, FileConfiguration config) {
+        try {
+            LuckPerms luckPerms = LuckPermsProvider.get();
+            User user = luckPerms.getUserManager().getUser(player.getUniqueId());
+            if (user == null) return false;
+            return config.getStringList("izin-verilen-ranklar").contains(user.getPrimaryGroup().toLowerCase());
+        } catch (Exception e) {
+            return player.hasPermission("zentrapvp.yetkili");
+        }
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        FileConfiguration config = plugin.getConfig();
+
+        if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
+            if (!sender.hasPermission("zentrapvp.admin")) {
+                sender.sendMessage(t("admin-yetki-yok", config));
+                return true;
+            }
+            plugin.reloadConfig();
+            sender.sendMessage(renkledir("&#00FF88✔ ZentraYetkiliSure konfigürasyon dosyası başarıyla yenilendi!"));
+            return true;
+        }
+
+        if (args.length > 0 && args[0].equalsIgnoreCase("loggönder")) {
+            if (!sender.hasPermission("zentrapvp.admin")) {
+                sender.sendMessage(t("admin-yetki-yok", config));
+                return true;
+            }
+            
+            String logTipi = (args.length > 1) ? args[1].toLowerCase() : "günlük";
+            if (!logTipi.equals("günlük") && !logTipi.equals("haftalık") && !logTipi.equals("toplam")) {
+                sender.sendMessage(renkledir("&cKullanım: /yetkilisüre loggönder <günlük/haftalık/toplam>"));
+                return true;
+            }
+
+            sender.sendMessage(t("log-hazirlaniyor", config));
+            
+            // Asenkron çalışma öncesi tip sabitlendi
+            final String gonderilecekTip = logTipi;
+            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                DiscordLogYollayıcı.sendStaffReport(plugin, gonderilecekTip);
+                sender.sendMessage(t("log-basarili", config));
+            });
+            return true;
+        }
+
+        String baslikUzatma = "Günlük";
+        String secilenTip = "gunluk";
+
+        if (args.length > 0) {
+            if (args[0].equalsIgnoreCase("haftalık")) {
+                secilenTip = "haftalik";
+                baslikUzatma = "Haftalık";
+            } else if (args[0].equalsIgnoreCase("toplam")) {
+                secilenTip = "toplam";
+                baslikUzatma = "Toplam";
+            }
+        }
+
+        if (sender instanceof Player && !yetkiliRankinaSahipMi((Player) sender, config)) {
+            sender.sendMessage(t("yetki-yok", config));
+            return true;
+        }
+
+        sender.sendMessage(renkledir(config.getString("mesajlar.ust-baslik").replace("Durumu", baslikUzatma + " Durumu")));
+        
+        String format = config.getString("mesajlar.liste-formati-genel", "&#FFFF00{sıralama}. {durum} &#FFAA00{yetkili}: &#00FFCC{sure}");
+        String passedIcon = t("baraj-gecen-icon", config);
+        String failedIcon = t("baraj-kalan-icon", config);
+        int hedef = config.getInt("hedef-saniye", 18000);
+
+        int sira = 1;
+
+        for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
+            if (!yetkiliRankinaSahipMi(onlinePlayer, config)) {
+                continue;
+            }
+
+            int birikmisSaniye = plugin.getDatabaseManager().getSeconds(onlinePlayer.getUniqueId(), secilenTip);
+            int oturumSaniyesi = 0;
+
+            if (AktiflikListener.loginTimes.containsKey(onlinePlayer.getUniqueId())) {
+                long girisZamani = AktiflikListener.loginTimes.get(onlinePlayer.getUniqueId());
+                oturumSaniyesi = (int) ((System.currentTimeMillis() - girisZamani) / 1000);
+            }
+
+            int toplamSaniye = birikmisSaniye + oturumSaniyesi;
+            String durum = (toplamSaniye >= hedef) ? passedIcon : failedIcon;
+            String dinamikSure = sureBicimlendir(toplamSaniye);
+
+            String mesajSatiri = format
+                    .replace("{sıralama}", String.valueOf(sira))
+                    .replace("{durum}", durum)
+                    .replace("{yetkili}", onlinePlayer.getName())
+                    .replace("{sure}", dinamikSure);
+
+            sender.sendMessage(renkledir(mesajSatiri));
+            sira++;
+        }
+
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        List<String> tamamlamalar = new ArrayList<>();
+        if (args.length == 1) {
+            List<String> ilkArgumanlar = new ArrayList<>(Arrays.asList("haftalık", "toplam"));
+            if (sender.hasPermission("zentrapvp.admin")) {
+                ilkArgumanlar.add("reload");
+                ilkArgumanlar.add("loggönder");
+            }
+            for (String s : ilkArgumanlar) {
+                if (s.toLowerCase().startsWith(args[0].toLowerCase())) {
+                    tamamlamalar.add(s);
+                }
+            }
+        } else if (args.length == 2 && args[0].equalsIgnoreCase("loggönder")) {
+            if (sender.hasPermission("zentrapvp.admin")) {
+                List<String> tipler = Arrays.asList("Günlük", "Haftalık", "Toplam");
+                for (String t : tipler) {
+                    if (t.toLowerCase().startsWith(args[1].toLowerCase())) {
+                        tamamlamalar.add(t);
+                    }
+                }
+            }
+        }
+        return tamamlamalar;
+    }
+}
